@@ -1,0 +1,130 @@
+name: Import project source
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Populate actual project source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROJECT_CONFIG: '{"id": "project-unreal-a1b9f71859", "title": "Two Steps Sideways, One Step Back", "description": "A 2.5D puzzle platformer in which intentional death and unusual checkpoint collisions become tools for reaching places that normal movement cannot.", "name": "Two-Steps-Sideways-One-Step-Back", "repository": "Ishmael366/Two-Steps-Sideways-One-Step-Back", "overview": "project-unreal-a1b9f71859.html", "reuse": false, "urls": ["https://github.com/Ishmael366/Unreal-FPS-Game/releases/download/simulations-unreal-source-batch/malriy--UEProject.tar.gz"]}'
+        run: |
+          python3 - <<'PY'
+          import os,json,urllib.request,urllib.parse,zipfile,tarfile,tempfile,shutil,subprocess,hashlib,re,concurrent.futures
+          from pathlib import Path
+          cfg=json.loads(os.environ['PROJECT_CONFIG']);root=Path.cwd();work=Path(tempfile.mkdtemp(prefix='project-import-'));token=os.environ['GH_TOKEN'];repo=os.environ['GITHUB_REPOSITORY']
+          def get(url,path):
+           path.parent.mkdir(parents=True,exist_ok=True)
+           with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'Project-source-transfer'}),timeout=180) as r,path.open('wb') as f:shutil.copyfileobj(r,f,1024*1024)
+          def safe(name):
+           p=Path(name.replace('\\','/'))
+           if p.is_absolute() or '..' in p.parts or re.match(r'^[A-Za-z]:',str(p)):raise RuntimeError('Unsafe archive path')
+           return p
+          def gh(*args,check=True):return subprocess.run(['gh',*args],check=check,capture_output=True,text=True)
+          def public_tree(spec,dest):
+           url='https://api.github.com/repos/'+spec['repo']+'/git/trees/'+spec.get('ref','main')+'?recursive=1'
+           with urllib.request.urlopen(urllib.request.Request(url,headers={'Authorization':'Bearer '+token,'User-Agent':'Project-source-transfer'}),timeout=60) as r:j=json.load(r)
+           entries=[e for e in j.get('tree',[]) if e['type']=='blob' and (any(e['path'].startswith(p) for p in spec.get('prefixes',[])) or e['path'] in spec.get('root_files',[]) or ('/' not in e['path'] and any(e['path'].endswith(ext) for ext in spec.get('root_extensions',[]))))]
+           def one(e):
+            rel=e['path'];strip=spec.get('strip','')
+            if strip:
+             if not rel.startswith(strip):return
+             rel=rel[len(strip):]
+            get('https://raw.githubusercontent.com/'+spec['repo']+'/'+spec.get('ref','main')+'/'+urllib.parse.quote(e['path']),dest/safe(rel))
+           with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:list(pool.map(one,entries))
+          def extract(archive,dest):
+           dest.mkdir(parents=True,exist_ok=True)
+           if zipfile.is_zipfile(archive):
+            with zipfile.ZipFile(archive) as z:
+             for info in z.infolist():
+              rel=safe(info.filename)
+              if info.is_dir():continue
+              if (info.external_attr>>16)&0o170000==0o120000:continue
+              p=dest/rel;p.parent.mkdir(parents=True,exist_ok=True)
+              with z.open(info) as src,p.open('wb') as out:shutil.copyfileobj(src,out)
+           elif tarfile.is_tarfile(archive):
+            with tarfile.open(archive) as t:
+             for m in t:
+              if not m.isfile():continue
+              p=dest/safe(m.name);p.parent.mkdir(parents=True,exist_ok=True)
+              with t.extractfile(m) as src,p.open('wb') as out:shutil.copyfileobj(src,out)
+           else:
+            listing=subprocess.check_output(['7z','l','-slt',str(archive)],text=True)
+            body=listing.split('----------',1)[-1]
+            for name in re.findall(r'^Path = (.+)$',body,re.M):safe(name)
+            if re.search(r'^(Symbolic Link|Hard Link) = ',body,re.M):raise RuntimeError('Archive contains links requiring manual handling')
+            subprocess.run(['7z','x','-y',str(archive),'-o'+str(dest)],check=True,stdout=subprocess.DEVNULL)
+          def strip_top(p):
+           while True:
+            children=[x for x in p.iterdir() if x.name not in ['__MACOSX','.DS_Store']]
+            if len(children)==1 and children[0].is_dir() and children[0].name not in ['Assets','Content','Source','Config','Plugins','Packages','ProjectSettings']:p=children[0]
+            else:return p
+          stage=work/'source';stage.mkdir()
+          if cfg.get('tree'):public_tree(cfg['tree'],stage)
+          elif cfg.get('single_file'):get(cfg['urls'][0],stage/cfg['single_file'])
+          else:
+           archive=work/'source.archive'
+           with archive.open('wb') as out:
+            for i,url in enumerate(cfg['urls']):
+             part=work/('part-'+str(i));get(url,part)
+             with part.open('rb') as src:shutil.copyfileobj(src,out,1024*1024)
+             part.unlink()
+           extract(archive,stage);archive.unlink();stage=strip_top(stage)
+          if cfg.get('subdir'):
+           target=stage/cfg['subdir']
+           if not target.exists():
+            candidates=[p.parent for p in stage.rglob('ProjectVersion.txt') if p.parent.name=='ProjectSettings']
+            candidates=[p.parent for p in candidates]
+            target=next((p for p in candidates if p.name.lower()==Path(cfg['subdir']).name.lower()),None)
+            if not target:raise RuntimeError('The specified project subfolder was not found')
+           # Keep applicable root notices when selecting one game from a multi-project archive.
+           for p in stage.glob('*'):
+            if p.is_file() and re.search(r'license|copying|notice',p.name,re.I):shutil.copy2(p,target/p.name)
+           stage=target
+          if cfg.get('overlay'):public_tree(cfg['overlay'],stage)
+          # Never run imported workflows, hooks, build scripts, or project code.
+          skip={'Library','Temp','Logs','obj','DerivedDataCache','Intermediate','.git','.vs','node_modules','__MACOSX','UserSettings'}
+          large=[];copied=[]
+          for current,dirs,files in os.walk(stage):
+           dirs[:]=[d for d in dirs if d not in skip and not (Path(current)==stage and d in ['Build','Builds','Binaries'])]
+           for name in files:
+            p=Path(current)/name
+            if p.is_symlink() or name=='.DS_Store':continue
+            rel=p.relative_to(stage)
+            if rel.parts[:2]==('.github','workflows'):rel=Path('docs/original-workflows')/Path(*rel.parts[2:]);rel=rel.with_name(rel.name+'.disabled')
+            if rel.name.lower()=='readme.md' and len(rel.parts)==1:rel=Path('docs/Source-README.md')
+            dest=root/rel;dest.parent.mkdir(parents=True,exist_ok=True)
+            if p.stat().st_size>95_000_000:large.append((p,str(rel)));continue
+            shutil.move(str(p),str(dest));copied.append(str(rel))
+          assets=[]
+          if large:
+           gh('release','create','project-assets','--repo',repo,'--title','Project build assets','--notes','Large original assets for this project. Use restore_assets.py before building.',check=False)
+           for p,rel in large:
+            digest=hashlib.sha256()
+            with p.open('rb') as f:
+             for block in iter(lambda:f.read(1024*1024),b''):digest.update(block)
+            name=digest.hexdigest()[:12]+'-'+p.name;upload=work/name;shutil.copy2(p,upload);gh('release','upload','project-assets',str(upload),'--repo',repo,'--clobber');upload.unlink();assets.append({'path':rel,'url':'https://github.com/'+repo+'/releases/download/project-assets/'+urllib.parse.quote(name),'sha256':digest.hexdigest(),'bytes':p.stat().st_size})
+           (root/'BUILD_ASSETS.json').write_text(json.dumps(assets,indent=2))
+           (root/'restore_assets.py').write_text("from pathlib import Path\nimport json,urllib.request,hashlib\nfor x in json.loads(Path('BUILD_ASSETS.json').read_text()):\n p=Path(x['path']);p.parent.mkdir(parents=True,exist_ok=True)\n if not p.exists():urllib.request.urlretrieve(x['url'],p)\n if hashlib.sha256(p.read_bytes()).hexdigest()!=x['sha256']:raise RuntimeError('Asset checksum mismatch: '+str(p))\n")
+          uprojects=list(root.rglob('*.uproject'));unity=list(root.rglob('ProjectVersion.txt'));package=list(root.glob('package.json'));web=list(root.rglob('index.html'));code=[x for x in copied if Path(x).suffix.lower() in ['.cs','.cpp','.h','.js','.ts','.py','.jsx','.tsx','.html','.pbix','.uasset','.umap']]
+          if uprojects:instructions='Open `'+str(uprojects[0].relative_to(root))+'` in the Unreal Engine version specified by that project. Build/package through Unreal Editor or its Automation Tool.';kind='Unreal project'
+          elif unity:instructions='Open the project in Unity using the editor version in `'+str(unity[0].relative_to(root))+'`. Install the project packages, then use its scenes and Build Settings.';kind='Unity project'
+          elif package:instructions='Install the dependencies declared in `package.json` and use the scripts listed there to run or build the project.';kind='Web project'
+          elif web:instructions='Serve the project with a static web server (for example, `python3 -m http.server 8000`) and open `'+str(web[0].relative_to(root))+'`.';kind='Web project'
+          elif any(x.endswith('.pbix') for x in copied):instructions='Open the Power BI report file in Power BI Desktop.';kind='Power BI report'
+          else:instructions='This repository contains the available project source/assets. Consult `docs/Source-README.md` for the original setup requirements.';kind='Source collection'
+          readme='# '+cfg['title']+'\n\n'+cfg.get('description','')+'\n\n## Build and run\n\n'+('Run `python3 restore_assets.py` to retrieve the original large build assets from this repository’s release.\n\n' if assets else '')+instructions+'\n\n## Project files\n\nThe actual source files, configuration, and included assets are stored in this repository. Original documentation is retained under `docs/Source-README.md` when supplied. Original license and copyright notices remain with the source.\n'
+          (root/'README.md').write_text(readme)
+          receipt={'project_id':cfg['id'],'repository':repo,'files':len(copied),'source_files':len(code),'kind':kind,'large_assets':len(assets),'complete':bool(copied and code)};(root/'.source-import.json').write_text(json.dumps(receipt,indent=2))
+          args=['git','-c','core.hooksPath=/dev/null','-c','filter.lfs.process=','-c','filter.lfs.clean=cat','-c','filter.lfs.required=false']
+          subprocess.run(args+['add','-A','-f'],check=True)
+          subprocess.run(['git','-c','core.hooksPath=/dev/null','-c','user.name=github-actions[bot]','-c','user.email=41898282+github-actions[bot]@users.noreply.github.com','commit','-m','Add '+cfg['title']+' project source and build files'],check=True,stdout=subprocess.DEVNULL)
+          subprocess.run(['git','-c','core.hooksPath=/dev/null','push','origin','HEAD'],check=True)
+          print(json.dumps(receipt))
+          shutil.rmtree(work,ignore_errors=True)
+          PY
